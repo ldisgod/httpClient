@@ -100,7 +100,7 @@ func (c *HTTPClient) Request() *resty.Request {
 		c.client.SetHeader("User-Agent", c.userAgent)
 	}
 
-	traceID, _ := c.ctx.Value("trace_id").(string)
+	traceID, _ := c.ctx.Value("trace").(string)
 	if traceID == "" {
 		traceID = randomHex(8)
 	}
