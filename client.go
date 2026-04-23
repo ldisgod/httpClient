@@ -141,10 +141,16 @@ func (c *HTTPClient) Request() *resty.Request {
 func (c *HTTPClient) onAfterResponse() resty.ResponseMiddleware {
 	return func(_ *resty.Client, r *resty.Response) error {
 		fields := map[string]any{
-			"request_method": r.Request.Method,
-			"request_uri":    r.Request.URL,
-			"status":         r.StatusCode(),
-			"latency_ms":     r.Time().Seconds() * 1000,
+			"request_method":  r.Request.Method,
+			"request_uri":     r.Request.URL,
+			"host":            r.RawResponse.Request.Host,
+			"status":          r.StatusCode(),
+			"latency_ms":      r.Time().Seconds() * 1000,
+			"request_query":   r.Request.QueryParam.Encode(),
+			"request_body":    r.Request.Body,
+			"response":        r.String(),
+			"request_attempt": r.Request.Attempt,
+			"x_request_id":    r.Header().Get("Request-Id"),
 		}
 		c.logger.Info(r.Request.Context(), "http request", fields)
 		return nil
@@ -154,9 +160,15 @@ func (c *HTTPClient) onAfterResponse() resty.ResponseMiddleware {
 func (c *HTTPClient) onError() resty.ErrorHook {
 	return func(r *resty.Request, err error) {
 		fields := map[string]any{
-			"request_method": r.Method,
-			"request_uri":    r.URL,
-			"error":          err.Error(),
+			"request_method":  r.Method,
+			"request_uri":     r.URL,
+			"error":           err.Error(),
+			"request_query":   r.QueryParam.Encode(),
+			"request_body":    r.Body,
+			"request_attempt": r.Attempt,
+		}
+		if r.RawRequest != nil {
+			fields["host"] = r.RawRequest.Host
 		}
 		c.logger.Error(r.Context(), "http request error", fields)
 	}
