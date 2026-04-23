@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -53,29 +54,39 @@ func Init(cfg Config, logger Logger) {
 }
 
 type HTTPClient struct {
-	client    *resty.Client
-	ctx       context.Context
-	logger    Logger
-	timeout   time.Duration
-	userAgent string
-	retry     int
-	tlsConfig *tls.Config
+	client       *resty.Client
+	ctx          context.Context
+	logger       Logger
+	timeout      time.Duration
+	userAgent    string
+	retry        int
+	retryWait    time.Duration
+	retryMaxWait time.Duration
+	tlsConfig    *tls.Config
+	logRequest   bool
+	logResponse  bool
+	checkCode    bool
 }
 
 func Client(ctx context.Context) *HTTPClient {
 	c := &HTTPClient{
-		client: resty.NewWithClient(&http.Client{Transport: defaultTransport}),
-		ctx:    ctx,
+		client:      resty.NewWithClient(&http.Client{Transport: defaultTransport}),
+		ctx:         ctx,
+		logRequest:  true,
+		logResponse: true,
 	}
 	if defaultConfig != nil {
 		c.timeout = defaultConfig.Timeout
 		c.userAgent = defaultConfig.UserAgent
 		c.retry = defaultConfig.RetryCount
+		c.retryWait = defaultConfig.RetryWaitTime
+		c.retryMaxWait = defaultConfig.RetryMaxWaitTime
 	}
 	if defaultLogger != nil {
 		c.logger = defaultLogger
 		c.client.OnAfterResponse(c.onAfterResponse())
 		c.client.OnError(c.onError())
+		c.client.AddRetryHook(c.onRetry())
 	}
 	return c
 }
@@ -90,8 +101,48 @@ func (c *HTTPClient) RetryCount(n int) *HTTPClient {
 	return c
 }
 
+func (c *HTTPClient) RetryWaitTime(d time.Duration) *HTTPClient {
+	c.retryWait = d
+	return c
+}
+
+func (c *HTTPClient) RetryMaxWaitTime(d time.Duration) *HTTPClient {
+	c.retryMaxWait = d
+	return c
+}
+
 func (c *HTTPClient) TLSConfig(cfg *tls.Config) *HTTPClient {
 	c.tlsConfig = cfg
+	return c
+}
+
+func (c *HTTPClient) Transport(t http.RoundTripper) *HTTPClient {
+	c.client.SetTransport(t)
+	return c
+}
+
+func (c *HTTPClient) UserAgent(ua string) *HTTPClient {
+	c.userAgent = ua
+	return c
+}
+
+func (c *HTTPClient) Headers(headers map[string]string) *HTTPClient {
+	c.client.SetHeaders(headers)
+	return c
+}
+
+func (c *HTTPClient) LogRequest(enabled bool) *HTTPClient {
+	c.logRequest = enabled
+	return c
+}
+
+func (c *HTTPClient) LogResponse(enabled bool) *HTTPClient {
+	c.logResponse = enabled
+	return c
+}
+
+func (c *HTTPClient) CheckHttpCode(enabled bool) *HTTPClient {
+	c.checkCode = enabled
 	return c
 }
 
@@ -122,18 +173,11 @@ func (c *HTTPClient) Request() *resty.Request {
 		retryCount = 0
 	}
 
-	retryWait := 100 * time.Millisecond
-	retryMaxWait := 2 * time.Second
-	if defaultConfig != nil {
-		retryWait = defaultConfig.RetryWaitTime
-		retryMaxWait = defaultConfig.RetryMaxWaitTime
-	}
-
 	return c.client.
 		SetTimeout(c.timeout).
 		SetRetryCount(retryCount).
-		SetRetryWaitTime(retryWait).
-		SetRetryMaxWaitTime(retryMaxWait).
+		SetRetryWaitTime(c.retryWait).
+		SetRetryMaxWaitTime(c.retryMaxWait).
 		R().
 		SetContext(c.ctx)
 }
@@ -146,13 +190,20 @@ func (c *HTTPClient) onAfterResponse() resty.ResponseMiddleware {
 			"host":            r.RawResponse.Request.Host,
 			"status":          r.StatusCode(),
 			"latency_ms":      r.Time().Seconds() * 1000,
-			"request_query":   r.Request.QueryParam.Encode(),
-			"request_body":    r.Request.Body,
-			"response":        r.String(),
 			"request_attempt": r.Request.Attempt,
-			"x_request_id":    r.Header().Get("Request-Id"),
+		}
+		if c.logRequest {
+			fields["request_query"] = r.Request.QueryParam.Encode()
+			fields["request_body"] = r.Request.Body
+		}
+		if c.logResponse {
+			fields["response"] = r.String()
 		}
 		c.logger.Info(r.Request.Context(), "http request", fields)
+
+		if c.checkCode && !r.IsSuccess() {
+			return errors.New(fmt.Sprintf("http %d: %s", r.StatusCode(), r.Status()))
+		}
 		return nil
 	}
 }
@@ -163,14 +214,34 @@ func (c *HTTPClient) onError() resty.ErrorHook {
 			"request_method":  r.Method,
 			"request_uri":     r.URL,
 			"error":           err.Error(),
-			"request_query":   r.QueryParam.Encode(),
-			"request_body":    r.Body,
 			"request_attempt": r.Attempt,
 		}
 		if r.RawRequest != nil {
 			fields["host"] = r.RawRequest.Host
 		}
+		if c.logRequest {
+			fields["request_query"] = r.QueryParam.Encode()
+			fields["request_body"] = r.Body
+		}
 		c.logger.Error(r.Context(), "http request error", fields)
+	}
+}
+
+func (c *HTTPClient) onRetry() resty.OnRetryFunc {
+	return func(r *resty.Response, err error) {
+		fields := map[string]any{
+			"request_method":  r.Request.Method,
+			"request_uri":     r.Request.URL,
+			"request_attempt": r.Request.Attempt,
+			"latency_ms":      r.Time().Seconds() * 1000,
+		}
+		if err != nil {
+			fields["error"] = err.Error()
+		}
+		if r.RawResponse != nil {
+			fields["status"] = r.StatusCode()
+		}
+		c.logger.Warn(r.Request.Context(), "http retry", fields)
 	}
 }
 
