@@ -2,7 +2,10 @@ package httpClient
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
+	"fmt"
 	"net"
 	"net/http"
 	"sync"
@@ -71,6 +74,8 @@ func Client(ctx context.Context) *HTTPClient {
 	}
 	if defaultLogger != nil {
 		c.logger = defaultLogger
+		c.client.OnAfterResponse(c.onAfterResponse())
+		c.client.OnError(c.onError())
 	}
 	return c
 }
@@ -90,29 +95,23 @@ func (c *HTTPClient) TLSConfig(cfg *tls.Config) *HTTPClient {
 	return c
 }
 
-func (c *HTTPClient) Logger(l Logger) *HTTPClient {
-	c.logger = l
-	return c
-}
-
 func (c *HTTPClient) Request() *resty.Request {
 	if c.userAgent != "" {
 		c.client.SetHeader("User-Agent", c.userAgent)
 	}
 
-	// inject trace headers from context
-	if traceID, ok := c.ctx.Value("trace_id").(string); ok && traceID != "" {
-		c.client.SetHeader("Trace-Id", traceID)
+	traceID, _ := c.ctx.Value("trace_id").(string)
+	if traceID == "" {
+		traceID = randomHex(8)
 	}
-	if requestID, ok := c.ctx.Value("request_id").(string); ok && requestID != "" {
-		c.client.SetHeader("Request-Id", requestID)
+	requestID, _ := c.ctx.Value("request_id").(string)
+	if requestID == "" {
+		requestID = randomHex(4)
 	}
 
-	// logging hooks
-	if c.logger != nil {
-		c.client.OnAfterResponse(c.onAfterResponse())
-		c.client.OnError(c.onError())
-	}
+	c.client.SetHeader("Trace-Id", traceID)
+	c.client.SetHeader("Request-Id", requestID)
+	c.client.SetHeader("Uber-Trace-Id", fmt.Sprintf("%s:%s::1", traceID, requestID))
 
 	if c.tlsConfig != nil {
 		c.client.SetTLSClientConfig(c.tlsConfig)
@@ -123,9 +122,18 @@ func (c *HTTPClient) Request() *resty.Request {
 		retryCount = 0
 	}
 
+	retryWait := 100 * time.Millisecond
+	retryMaxWait := 2 * time.Second
+	if defaultConfig != nil {
+		retryWait = defaultConfig.RetryWaitTime
+		retryMaxWait = defaultConfig.RetryMaxWaitTime
+	}
+
 	return c.client.
 		SetTimeout(c.timeout).
 		SetRetryCount(retryCount).
+		SetRetryWaitTime(retryWait).
+		SetRetryMaxWaitTime(retryMaxWait).
 		R().
 		SetContext(c.ctx)
 }
@@ -152,4 +160,10 @@ func (c *HTTPClient) onError() resty.ErrorHook {
 		}
 		c.logger.Error(r.Context(), "http request error", fields)
 	}
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }
